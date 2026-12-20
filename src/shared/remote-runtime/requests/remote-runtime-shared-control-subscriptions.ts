@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { RuntimeRpcResponse } from '../rpc/runtime-rpc-envelope'
 import {
+  endsWithSharedControlSocket,
   getCleanupRequest,
   getSubscriptionId
 } from '../control/remote-runtime-shared-control-protocol'
@@ -66,8 +67,13 @@ export function closeSharedControlLogicalSubscription(args: {
   if (!args.subscription) {
     return
   }
+  if (args.subscription.binaryChannel !== undefined) {
+    // A binary-channel stream closes via its channel Close frame; never wait for a text subscriptionId.
+    finishSharedControlSubscription(args.subscriptions, args.subscription, false)
+    return
+  }
   const cleanup = getCleanupRequest(args.subscription)
-  if (cleanup) {
+  if (cleanup && args.subscription.sent) {
     finishSharedControlSubscription(args.subscriptions, args.subscription, false)
     args.request(cleanup.method, cleanup.params, args.subscription.idlePassive)
     return
@@ -110,9 +116,9 @@ export function replaySharedControlSubscriptions(args: {
   tagReplayedResponses?: boolean
 }): void {
   for (const subscription of args.subscriptions.values()) {
-    // A channel stream never replays: one that ended with a socket is gone, and a new one is sent
-    // by its own start, after its abort check.
-    if (subscription.closeAfterReady || subscription.binaryChannel !== undefined) {
+    // A socket-scoped stream never replays: one that ended with a socket is gone, and an unsent
+    // one is sent by its own start path after its abort check.
+    if (subscription.closeAfterReady || endsWithSharedControlSocket(subscription)) {
       continue
     }
     subscription.sent = false

@@ -52,7 +52,8 @@ import {
 import {
   MANAGED_SERVER_MOBILE_RUNTIME_CAPABILITY,
   MANAGED_SERVER_RUNTIME_CAPABILITY,
-  REMOTE_RUNTIME_SHARED_CONTROL_CAPABILITY
+  REMOTE_RUNTIME_SHARED_CONTROL_CAPABILITY,
+  REMOTE_RUNTIME_SHARED_CONTROL_STREAMS_CAPABILITY
 } from '../../../shared/remote-runtime/protocol/host-runtime-capabilities'
 import { SESSION_TABS_AUTHORITATIVE_INVENTORY_RUNTIME_CAPABILITY } from '../../../shared/remote-runtime/protocol/session-tabs-runtime-capabilities'
 import {
@@ -203,7 +204,9 @@ export abstract class OrcaRuntimeWithGetStatus extends RuntimeWorkspaceChangeEve
           (capability !== BROWSER_FLOATING_WORKSPACE_RUNTIME_CAPABILITY ||
             supportsFloatingWorkspaceBrowser) &&
           // Nested-runtime E2E exercises legacy transport without maintaining an old binary.
-          (!disableSharedControl || capability !== REMOTE_RUNTIME_SHARED_CONTROL_CAPABILITY) &&
+          (!disableSharedControl ||
+            (capability !== REMOTE_RUNTIME_SHARED_CONTROL_CAPABILITY &&
+              capability !== REMOTE_RUNTIME_SHARED_CONTROL_STREAMS_CAPABILITY)) &&
           (!disablePairedParking || capability !== TERMINAL_PAIRED_PARKING_RUNTIME_CAPABILITY) &&
           (!disableAuthSessionTabs ||
             capability !== SESSION_TABS_AUTHORITATIVE_INVENTORY_RUNTIME_CAPABILITY) &&

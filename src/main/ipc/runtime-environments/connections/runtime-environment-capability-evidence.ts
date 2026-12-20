@@ -11,7 +11,13 @@ export type RuntimeEnvironmentCapabilityEvidence = {
 }
 
 export type RuntimeEnvironmentCapabilityOutcome =
-  | { kind: 'supported'; evidence: RuntimeEnvironmentCapabilityEvidence; runtimeId: string }
+  | {
+      kind: 'supported'
+      evidence: RuntimeEnvironmentCapabilityEvidence
+      runtimeId: string
+      sharedControlStreams?: boolean
+      streamsEpoch?: number
+    }
   | { kind: 'unsupported'; evidence: RuntimeEnvironmentCapabilityEvidence; runtimeId: string }
   | { kind: 'stale_incarnation' }
 
@@ -19,11 +25,14 @@ type AcceptedEvidence = {
   evidence: RuntimeEnvironmentCapabilityEvidence
   verdict: RuntimeEnvironmentCapabilityVerdict
   runtimeId: string
+  sharedControlStreams: boolean
+  streamsEpoch: number
 }
 
 type EvidenceState = {
   epoch: number
   nextSequence: number
+  streamsEpoch: number
   accepted: AcceptedEvidence | null
 }
 
@@ -40,7 +49,7 @@ export function clearRuntimeEnvironmentCapabilityEvidence(environmentId: string)
 function stateFor(environmentId: string): EvidenceState {
   let state = evidenceByEnvironment.get(environmentId)
   if (!state) {
-    state = { epoch: 0, nextSequence: 0, accepted: null }
+    state = { epoch: 0, nextSequence: 0, streamsEpoch: 0, accepted: null }
     evidenceByEnvironment.set(environmentId, state)
   }
   return state
@@ -65,6 +74,21 @@ export function advanceRuntimeEnvironmentCapabilityIncarnation(environmentId: st
   state.accepted = null
 }
 
+/** A shared-control disconnect ends proof that the peer still supports multiplexed transcript streams
+ *  until the reconnected socket's status check verifies it again. */
+export function invalidateRuntimeEnvironmentSharedControlStreams(environmentId: string): void {
+  const state = evidenceByEnvironment.get(environmentId)
+  if (!state?.accepted?.sharedControlStreams) {
+    return
+  }
+  state.streamsEpoch += 1
+  state.accepted = {
+    ...state.accepted,
+    sharedControlStreams: false,
+    streamsEpoch: state.streamsEpoch
+  }
+}
+
 export function getRuntimeEnvironmentCapabilityIncarnation(environmentId: string): number {
   return stateFor(environmentId).epoch
 }
@@ -73,6 +97,7 @@ export function applyRuntimeEnvironmentCapabilityVerdict(args: {
   evidence: RuntimeEnvironmentCapabilityEvidence
   verdict: RuntimeEnvironmentCapabilityVerdict
   runtimeId: string
+  sharedControlStreams?: boolean
 }): boolean {
   const state = stateFor(args.evidence.environmentId)
   if (
@@ -84,7 +109,9 @@ export function applyRuntimeEnvironmentCapabilityVerdict(args: {
   state.accepted = {
     evidence: args.evidence,
     verdict: args.verdict,
-    runtimeId: args.runtimeId
+    runtimeId: args.runtimeId,
+    sharedControlStreams: args.verdict === 'capable' && args.sharedControlStreams === true,
+    streamsEpoch: state.streamsEpoch
   }
   return true
 }
@@ -92,13 +119,22 @@ export function applyRuntimeEnvironmentCapabilityVerdict(args: {
 export function runtimeEnvironmentCapabilityOutcome(
   evidence: RuntimeEnvironmentCapabilityEvidence,
   verdict: RuntimeEnvironmentCapabilityVerdict,
-  runtimeId: string
+  runtimeId: string,
+  sharedControlStreams = false,
+  streamsEpoch?: number
 ): RuntimeEnvironmentCapabilityOutcome {
-  return {
-    kind: verdict === 'capable' ? 'supported' : 'unsupported',
-    evidence,
-    runtimeId
-  }
+  return verdict === 'capable'
+    ? {
+        kind: 'supported',
+        evidence,
+        runtimeId,
+        ...(sharedControlStreams ? { sharedControlStreams: true, streamsEpoch } : {})
+      }
+    : {
+        kind: 'unsupported',
+        evidence,
+        runtimeId
+      }
 }
 
 export function getAcceptedRuntimeEnvironmentCapabilityOutcome(
@@ -117,7 +153,9 @@ export function getAcceptedRuntimeEnvironmentCapabilityOutcome(
   return runtimeEnvironmentCapabilityOutcome(
     accepted.evidence,
     accepted.verdict,
-    accepted.runtimeId
+    accepted.runtimeId,
+    accepted.sharedControlStreams,
+    accepted.streamsEpoch
   )
 }
 
@@ -132,11 +170,21 @@ export function isRuntimeEnvironmentCapabilityOutcomeCurrent(
     return false
   }
   const accepted = state.accepted
+  if (
+    outcome.kind === 'supported' &&
+    outcome.sharedControlStreams === true &&
+    accepted &&
+    (!accepted.sharedControlStreams || outcome.streamsEpoch !== state.streamsEpoch)
+  ) {
+    return false
+  }
   if (!accepted || accepted.evidence.sequence <= outcome.evidence.sequence) {
     return true
   }
   return (
-    ((outcome.kind === 'supported' && accepted.verdict === 'capable') ||
+    ((outcome.kind === 'supported' &&
+      accepted.verdict === 'capable' &&
+      (outcome.sharedControlStreams !== true || accepted.sharedControlStreams === true)) ||
       (outcome.kind === 'unsupported' && accepted.verdict === 'absent')) &&
     accepted.runtimeId === outcome.runtimeId
   )

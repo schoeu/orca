@@ -7,6 +7,7 @@ import {
   type RuntimeEnvironmentCapabilityOutcome
 } from './runtime-environment-capability-evidence'
 import {
+  getOwnedRuntimeEnvironmentStatusOwner,
   getRuntimeEnvironmentStatusOwner,
   resetRuntimeEnvironmentStatusOwners
 } from './runtime-environment-request-connections'
@@ -20,13 +21,24 @@ export async function supportsSharedControl(
   userDataPath: string,
   environment: KnownRuntimeEnvironment,
   connection: PairedRuntimeConnection,
-  timeoutMs: number
+  timeoutMs: number,
+  options?: { requireSharedControlStreams?: boolean }
 ): Promise<RuntimeEnvironmentCapabilityOutcome> {
-  const accepted = getAcceptedRuntimeEnvironmentCapabilityOutcome(
-    environment.id,
-    connection,
-    environment.runtimeId
-  )
+  const existingSnapshot = getOwnedRuntimeEnvironmentStatusOwner(environment.id)?.read() ?? null
+  // Multiplexed transcript streams never trust cached capability evidence when the host status owner
+  // is blocked, retired, or awaiting post-reconnect verification.
+  const canUseCached =
+    !options?.requireSharedControlStreams ||
+    (existingSnapshot !== null &&
+      !existingSnapshot.retired &&
+      existingSnapshot.verification === 'verified')
+  const accepted = canUseCached
+    ? getAcceptedRuntimeEnvironmentCapabilityOutcome(
+        environment.id,
+        connection,
+        environment.runtimeId
+      )
+    : null
   if (accepted) {
     return accepted
   }

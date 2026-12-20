@@ -34,10 +34,16 @@ export function bindStructuredAgentSessionStream(
     registration = ctx.runtime.registerOwnedSubscriptionCleanup(
       subscriptionId,
       cleanup,
-      ctx.connectionId
+      ctx.connectionId,
+      ctx.requestId
     )
   } else {
-    ctx.runtime.registerSubscriptionCleanup(subscriptionId, cleanup, ctx.connectionId)
+    ctx.runtime.registerSubscriptionCleanup(
+      subscriptionId,
+      cleanup,
+      ctx.connectionId,
+      ctx.requestId
+    )
     registration = { releaseIfCurrent: () => ctx.runtime.cleanupSubscription(subscriptionId) }
   }
   releaseTransportSubscription = registration.releaseIfCurrent

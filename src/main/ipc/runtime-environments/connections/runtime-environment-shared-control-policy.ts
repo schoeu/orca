@@ -4,7 +4,10 @@ import { ELECTRON_REMOTE_RUNTIME_CLIENT_CAPABILITIES } from '../../../../shared/
 import { IDLE_PASSIVE_CONTROL_CLIENT_CAPABILITY } from '../../../../shared/remote-runtime/protocol/orcad-runtime-capabilities'
 import { sharedHostKey } from '../../../../shared/remote-runtime/pairing/shared-host-keys'
 import { BOTS_SHARE_WORKSPACES_CAPABILITY } from '../../../../shared/bot-runtime-capabilities'
-import { isRuntimeEnvironmentCapabilityPaused } from './runtime-environment-capability-evidence'
+import {
+  invalidateRuntimeEnvironmentSharedControlStreams,
+  isRuntimeEnvironmentCapabilityPaused
+} from './runtime-environment-capability-evidence'
 import { isRuntimeEnvironmentManuallyDisconnected } from '../connectivity/runtime-environment-manual-disconnect'
 import { handleSharedControlRefusal } from '../pairing/runtime-environment-pairing-refusal-registry'
 import { traceSharedControlSocketClose } from '../status/runtime-environment-control-socket-close-trace'
@@ -43,7 +46,10 @@ export function sharedControlEnvironmentPolicy(
       : {}),
     prepareSleepCheck: () => prepareRecipeVmServerSleepCheck(environmentId),
     onAuthenticationRejected: () => handleSharedControlRefusal(environmentId, pairingKey),
-    onSocketClosed: (record) => traceSharedControlSocketClose(environmentId, record)
+    onSocketClosed: (record) => {
+      invalidateRuntimeEnvironmentSharedControlStreams(environmentId)
+      traceSharedControlSocketClose(environmentId, record)
+    }
   }
 }
 

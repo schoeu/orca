@@ -17,7 +17,8 @@ vi.mock('../../../../shared/remote-runtime/host-catalog/runtime-environments', a
 vi.mock('../connections/runtime-environment-shared-control-support', () => ({
   supportsSharedControl: async () => ({ kind: 'supported', runtimeId: 'rt-1', evidence: {} })
 }))
-vi.mock('../connections/runtime-environment-capability-evidence', () => ({
+vi.mock('../connections/runtime-environment-capability-evidence', async (actual) => ({
+  ...(await actual<object>()),
   isRuntimeEnvironmentCapabilityOutcomeCurrent: () => true
 }))
 vi.mock('../connections/runtime-environment-request-connections', () => ({

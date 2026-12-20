@@ -34,7 +34,7 @@ import { RuntimeRpcBotShareDevices } from './runtime-rpc-bot-share-devices'
 import { exchangeSocketPairingTicket } from './runtime-rpc-pairing-ticket-exchange'
 import { createPairingDirectEndpointsReader } from './pairing/network/pairing-direct-endpoints'
 import { socketPairingRpcContext } from './runtime-rpc-socket-pairing-context'
-import { limitRuntimeRpcReplySize } from './runtime-rpc-reply-size-limit'
+import { limitRuntimeRpcReplySize, releaseEndedReplyStream } from './runtime-rpc-reply-size-limit'
 import {
   effectiveStagedReplyCapabilities,
   RuntimeRpcStagedReplies,
@@ -202,6 +202,9 @@ export class RuntimeRpcDeviceDispatch extends RuntimeRpcBotShareDevices {
       reply(JSON.stringify(this.buildError(request.id, 'bad_request', channel.error)))
       return
     }
+    // Each non-channel dispatch owns a private abort controller so an oversize/error frame ends
+    // only this invocation's stream and never kills a later stream reusing (connectionId, request.id).
+    const requestAbort = channel ? null : new AbortController()
     // A stream on a channel lives until a reply ends it (an answer, an error or `end`; the client
     // ends it there too), the client closes the channel, or the socket closes. A subscribe handler
     // returns once it registers, so its return is not the stream's end.
@@ -211,16 +214,16 @@ export class RuntimeRpcDeviceDispatch extends RuntimeRpcBotShareDevices {
           ? { ...answer, result: homeAnswerToView(answer.result, device.view) }
           : answer
       const whole = replyForRequest(JSON.stringify(response))
-      if (!whole || !response.ok || !response.streaming || isEndResult(response.result)) {
-        channel?.release()
-      }
+      const ended = response.ok && isEndResult(response.result)
+      releaseEndedReplyStream(channel, whole, response, ended, () => requestAbort?.abort())
     }
     // A stream on a binary channel is its own connection, as if it had a socket of its own.
     const connectionId = channel?.connectionId ?? socketConnectionId
+    const requestSignal = channel?.signal ?? requestAbort?.signal
     const signal =
-      channel && abortRegistration
-        ? AbortSignal.any([abortRegistration.signal, channel.signal])
-        : (channel?.signal ?? abortRegistration?.signal)
+      requestSignal && abortRegistration
+        ? AbortSignal.any([abortRegistration.signal, requestSignal])
+        : (requestSignal ?? abortRegistration?.signal)
     try {
       await this.dispatcher.dispatchStreamingObjects(request, sendReply, {
         // Validated credentials preserve federation ownership without trusting request fields.

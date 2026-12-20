@@ -18,6 +18,7 @@ export async function startSharedControlSubscription<TResult>(args: {
   callbacks: SharedControlSubscriptionCallbacks<TResult>
   signal?: AbortSignal
   ensureReady: () => Promise<void>
+  beforeSend?: () => void
   sendSubscription: (subscription: SharedControlLogicalSubscription<unknown>) => void
   closeSubscription: (requestId: string) => void
   executionHost?: `runtime:${string}`
@@ -63,6 +64,7 @@ export async function startSharedControlSubscription<TResult>(args: {
   try {
     await args.ensureReady()
     throwIfSignalAborted(args.signal)
+    args.beforeSend?.()
   } catch (error) {
     args.closeSubscription(requestId)
     throw error

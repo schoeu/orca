@@ -27,10 +27,7 @@ import {
   clearSharedControlAnswerSource,
   setSharedControlAnswerSource
 } from './runtime-environment-shared-control-answers'
-import {
-  advanceRuntimeEnvironmentTransportGeneration,
-  getRuntimeEnvironmentTransportGeneration
-} from './runtime-environment-transport-generation'
+import { getRuntimeEnvironmentTransportGeneration } from './runtime-environment-transport-generation'
 import { noteRuntimeEnvironmentSharedControlContact } from '../status/runtime-environment-contact-loss'
 import { declareWslHostClient } from '../../../wsl/host-lifecycle/wsl-host-client-declaration'
 import { onWslHostIdleStopCleared } from '../../../wsl/host-lifecycle/wsl-host-idle-stop'
@@ -43,6 +40,7 @@ import { noteRemoteRuntimeConnectionReady } from './runtime-environment-connecti
 import { noteRuntimeEnvironmentTransportPublished } from './runtime-environment-transport-publication'
 import {
   requestConnections,
+  retireCachedSharedControlConnection,
   sharedControlConnections
 } from './runtime-environment-connection-caches'
 
@@ -200,7 +198,7 @@ export function subscribeRemoteRuntimeSharedControlRequest<TResult>(
     onError: (error: { code: string; message: string }) => void
     onClose?: () => void
   },
-  ...streamArgs: [signal?: AbortSignal, stream?: { idlePassive: true }]
+  ...streamArgs: [signal?: AbortSignal, stream?: { idlePassive?: true; beforeSend?: () => void }]
 ): Promise<RemoteRuntimeSharedSubscription> {
   const connection = getSharedControlConnection(environmentId, pairedConnection)
   return connection.subscribe(method, params, timeoutMs, callbacks, ...streamArgs)
@@ -211,7 +209,7 @@ export function closeRemoteRuntimeSharedControlConnection(environmentId: string)
   const cached = sharedControlConnections.get(environmentId)
   sharedControlConnections.delete(environmentId)
   clearSharedControlAnswerSource(environmentId)
-  cached?.connection.close()
+  retireCachedSharedControlConnection(environmentId, cached)
 }
 
 /** This desktop signed in, out or switched: every paired host it holds open hears the new account. */
@@ -266,8 +264,9 @@ function getSharedControlConnection(
   const pairingKey = getPairingKey(pairedConnection)
   let cached = sharedControlConnections.get(environmentId)
   if (!cached || cached.pairingKey !== pairingKey) {
-    advanceRuntimeEnvironmentTransportGeneration(environmentId)
-    cached?.connection.close()
+    // Only retiring a prior pairing's connection advances transport generation; first cold-start
+    // establishment belongs to the current generation so concurrent setup is not misread as re-pair.
+    retireCachedSharedControlConnection(environmentId, cached)
     const transportGeneration = getRuntimeEnvironmentTransportGeneration(environmentId)
     let answeredAt: number | null = null
     const connection: RemoteRuntimeSharedControlConnection =

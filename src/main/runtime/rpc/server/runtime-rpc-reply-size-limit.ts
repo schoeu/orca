@@ -39,3 +39,21 @@ export function limitRuntimeRpcReplySize(
     return false
   }
 }
+
+/** Releases a binary channel or shared-control text stream once a reply frame terminates it. */
+export function releaseEndedReplyStream(
+  channel: { release: () => void } | null | undefined,
+  whole: boolean,
+  response: RpcResponse,
+  ended: boolean,
+  releaseSharedTextStream: () => void
+): void {
+  const isStreaming = response.ok && response.streaming === true
+  if (!whole || !response.ok || !isStreaming || ended) {
+    if (channel) {
+      channel.release()
+    } else if (!response.ok || (isStreaming && !whole)) {
+      releaseSharedTextStream()
+    }
+  }
+}

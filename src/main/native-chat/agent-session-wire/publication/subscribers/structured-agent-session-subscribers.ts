@@ -147,13 +147,13 @@ export class AgentSessionSubscribers {
     this.promptSuggestions.opened(subscriber)
     this.contextUsage.opened(subscriber)
     const { sessionId, id } = subscriber
-    return () => this.close(sessionId, id)
+    return () => this.close(sessionId, id, subscriber)
   }
 
-  close(sessionId: string, id: string): void {
+  close(sessionId: string, id: string, expected?: Subscriber): void {
     const session = this.bySession.get(sessionId)
     const subscriber = session?.get(id)
-    if (!session || !subscriber) {
+    if (!session || !subscriber || (expected && subscriber !== expected)) {
       return
     }
     this.drop(subscriber)

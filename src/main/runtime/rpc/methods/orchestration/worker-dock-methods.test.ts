@@ -1,6 +1,13 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { OrchestrationDb } from '../../../orchestration/db/orchestration-db'
-import type { RpcContext } from '../../core'
+import { RuntimeSubscriptionRegistry } from '../../../client/runtime-subscription-registry'
+import { testOrcaSessionId } from '../../../../../shared/agent-session/identity/orca-session-address-test-fixture'
+import { RUNTIME_RPC_REPLY_TOO_LARGE_CODE } from '../../../../../shared/remote-runtime/rpc/runtime-rpc-staged-reply'
+import type { RpcContext, RpcResponse } from '../../core'
+import {
+  limitRuntimeRpcReplySize,
+  releaseEndedReplyStream
+} from '../../server/runtime-rpc-reply-size-limit'
 import type { RpcCallerIdentity } from '../../callers/rpc-caller-identity'
 import { ORCHESTRATION_WORKER_DOCK_METHODS } from './worker-dock-methods'
 import {
@@ -241,4 +248,125 @@ it('stops a worker once for a double-clicked and then retried dock Stop', async 
   expect(second).toBe(first)
   expect(retried).toMatchObject({ state: 'stopped', alreadySettled: true })
   expect(db.getWorkerDispatch(dispatch.id)?.state).toBe('stopped')
+})
+
+it('releases workerDockSubscribe immediately when its synchronous initial snapshot exceeds the 4 MiB reply limit while keeping sibling dock streams alive (R6)', async () => {
+  const db = new OrchestrationDb(':memory:')
+  databases.push(db)
+  const party = 'orca_session_id:22222222-2222-4222-8222-222222222222'
+  const siblingParty = 'orca_session_id:33333333-3333-4333-8333-333333333333'
+  const bigTask = db.createTask({ runId: 'run_legacy_local', spec: 'Oversize dock snapshot' })
+  db.db
+    .prepare('UPDATE tasks SET task_title = ? WHERE id = ?')
+    .run('z'.repeat(5 * 1024 * 1024), bigTask.id)
+  db.createStartingWorkerDispatch({
+    creator: {
+      kind: 'session',
+      orcaSessionId: testOrcaSessionId('22222222-2222-4222-8222-222222222222')
+    },
+    maxDepth: 10,
+    taskId: bigTask.id,
+    startOptions: { agent: 'codex' }
+  })
+
+  const subscribeMethod = ORCHESTRATION_WORKER_DOCK_METHODS.find(
+    (method) => method.name === 'orchestration.workerDockSubscribe'
+  )
+  expect(subscribeMethod).toBeDefined()
+  if (!subscribeMethod || subscribeMethod.name !== 'orchestration.workerDockSubscribe') {
+    return
+  }
+
+  const registry = new RuntimeSubscriptionRegistry()
+  const activityUnsubscribes: ReturnType<typeof vi.fn>[] = []
+  const runtime = {
+    getOrchestrationDb: () => db,
+    getAgentStatusRows: () => [],
+    subscribeAgentStatusRowChanges: () => {
+      const unsub = vi.fn()
+      activityUnsubscribes.push(unsub)
+      return unsub
+    },
+    registerSubscriptionCleanup: registry.register.bind(registry),
+    registerOwnedSubscriptionCleanup: registry.registerOwned.bind(registry),
+    cleanupSubscription: registry.cleanup.bind(registry),
+    releaseSubscriptionByRequest: registry.releaseByRequest.bind(registry)
+  }
+
+  // Open a real sibling dock stream on the same connection.
+  const siblingAbort = new AbortController()
+  const siblingFrames: unknown[] = []
+  const siblingPromise = subscribeMethod.handler(
+    { party: siblingParty, includeRows: true },
+    // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: workerDockSubscribe uses only runtime, signal, connectionId, requestId.
+    {
+      runtime,
+      connectionId: 'conn-dock',
+      requestId: 'req-dock-sibling',
+      signal: siblingAbort.signal
+    } as unknown as RpcContext,
+    (frame) => siblingFrames.push(frame)
+  )
+  expect(siblingFrames).toHaveLength(1)
+
+  // Open the oversized dock stream through the real limitRuntimeRpcReplySize + releaseEndedReplyStream path.
+  const oversizeAbort = new AbortController()
+  const oversizeReplies: RpcResponse[] = []
+  const boundedReply = limitRuntimeRpcReplySize(
+    'req-dock-oversize',
+    (raw) => oversizeReplies.push(JSON.parse(raw)),
+    (id, code, message) => ({
+      id,
+      ok: false,
+      error: { code, message },
+      _meta: { runtimeId: 'rt-1' }
+    })
+  )
+  const cleanupSpy = vi.spyOn(registry, 'cleanupAndWait')
+
+  await subscribeMethod.handler(
+    { party, includeRows: true },
+    // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: workerDockSubscribe uses only runtime, signal, connectionId, requestId.
+    {
+      runtime,
+      connectionId: 'conn-dock',
+      requestId: 'req-dock-oversize',
+      signal: oversizeAbort.signal
+    } as unknown as RpcContext,
+    (frame) => {
+      const response: RpcResponse = {
+        id: 'req-dock-oversize',
+        ok: true,
+        streaming: true,
+        result: frame,
+        _meta: { runtimeId: 'rt-1' }
+      }
+      const whole = boundedReply(JSON.stringify(response))
+      const ended =
+        typeof frame === 'object' && frame !== null && 'type' in frame && frame.type === 'end'
+      releaseEndedReplyStream(null, whole, response, ended, () => oversizeAbort.abort())
+    }
+  )
+
+  // Must emit exactly the single oversize error (no trailing end frame), dispose the dock listener,
+  // and leave zero registry entry.
+  expect(oversizeReplies).toHaveLength(1)
+  expect(oversizeReplies[0]).toMatchObject({
+    ok: false,
+    error: { code: RUNTIME_RPC_REPLY_TOO_LARGE_CODE }
+  })
+  expect(cleanupSpy).toHaveBeenCalledTimes(1)
+  // Oversize stream's activity subscription (if attached) must be torn down while sibling stays active.
+  for (const unsub of activityUnsubscribes.slice(1)) {
+    expect(unsub).toHaveBeenCalledTimes(1)
+  }
+  cleanupSpy.mockClear()
+  registry.releaseByRequest('conn-dock', 'req-dock-oversize')
+  expect(cleanupSpy).not.toHaveBeenCalled()
+
+  // Sibling dock stream stays alive until explicitly aborted.
+  const beforeSiblingEnd = siblingFrames.length
+  siblingAbort.abort()
+  await siblingPromise
+  expect(siblingFrames.slice(beforeSiblingEnd)).toEqual([{ type: 'end' }])
 })

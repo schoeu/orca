@@ -3,7 +3,10 @@ import { isRuntimeRelayEndpoint } from '../../../../shared/remote-runtime/pairin
 import { getRuntimeDesktopSurface } from '../../../runtime/construction/runtime-desktop-surface'
 import { sendRemoteRuntimeRequestOnSocket } from '../../../../shared/remote-runtime/requests/remote-runtime-request-socket'
 import '../../../../shared/remote-runtime/protocol/protocol-version'
-import { REMOTE_RUNTIME_SHARED_CONTROL_CAPABILITY } from '../../../../shared/remote-runtime/protocol/host-runtime-capabilities'
+import {
+  REMOTE_RUNTIME_SHARED_CONTROL_CAPABILITY,
+  REMOTE_RUNTIME_SHARED_CONTROL_STREAMS_CAPABILITY
+} from '../../../../shared/remote-runtime/protocol/host-runtime-capabilities'
 import { ELECTRON_REMOTE_RUNTIME_CLIENT_CAPABILITIES } from '../../../../shared/remote-runtime/protocol/electron-remote-runtime-client-capabilities'
 import {
   getPreferredPairedRuntimeConnection,
@@ -191,13 +194,18 @@ export function createRuntimeEnvironmentStatusOwner(
     verified: (response, active) => {
       const capable =
         response.result.capabilities?.includes(REMOTE_RUNTIME_SHARED_CONTROL_CAPABILITY) ?? false
+      const sharedControlStreams =
+        capable &&
+        (response.result.capabilities?.includes(REMOTE_RUNTIME_SHARED_CONTROL_STREAMS_CAPABILITY) ??
+          false)
       if (capable && active) {
         transport.noteHostCapabilities(response.result.capabilities)
       }
       const accepted = applyRuntimeEnvironmentCapabilityVerdict({
         evidence,
         verdict: capable ? 'capable' : 'absent',
-        runtimeId: response._meta.runtimeId
+        runtimeId: response._meta.runtimeId,
+        sharedControlStreams
       })
       if (accepted && active && !isRuntimeEnvironmentManuallyDisconnected(environment.id)) {
         clearedInstallationOnRefusal = false

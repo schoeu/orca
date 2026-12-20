@@ -10,7 +10,10 @@ import {
   projectBackgroundTaskEvent
 } from '../history/structured-agent-session-background-task-capability'
 import { projectTurnItemEvent } from '../history/structured-agent-session-turn-item-capability'
-import { requireInstalledStructuredHost as requireInstalledHost } from '../creation/structured-agent-session-gate'
+import {
+  requireInstalledStructuredHost as requireInstalledHost,
+  requireStructuredCapability
+} from '../creation/structured-agent-session-gate'
 import { bindStructuredAgentSessionStream } from './structured-agent-session-status-stream'
 import { structuredAgentSessionSubscriptionId as subscriptionIdFor } from './structured-agent-session-subscription-id'
 import { SubscribeParams } from '../../../../../../shared/rpc-contract/structured-agent-session/structured-agent-session-subscribe-params'
@@ -27,11 +30,13 @@ export const STRUCTURED_AGENT_SESSION_SUBSCRIBE_METHOD = defineStreamingMethod({
   share: SHARE_BY_SESSION,
   params: SubscribeParams,
   handler: async (params, ctx, emitFrame) => {
+    requireStructuredCapability(ctx)
     const { capabilities } = params
     const appends =
       capabilities?.textAppend === 1 ? sendingTextAppends(emitFrame, capabilities) : null
     const emit = appends ?? emitFrame
-    const host = await requireInstalledHost(ctx, params.sessionId)
+    // Bind cleanup before awaiting lazy host installation so a concurrent agentSession.unsubscribe
+    // on a shared control socket cancels the pending subscribe instead of leaking it.
     const subscriptionId = subscriptionIdFor(ctx, params.sessionId)
     // A stream reads; it never keeps an agent alive or starts one.
     let dispose = (): void => {}
@@ -47,65 +52,79 @@ export const STRUCTURED_AGENT_SESSION_SUBSCRIBE_METHOD = defineStreamingMethod({
     if (stream.isClosed()) {
       return
     }
-    const projectBackgroundTasks = backgroundTaskSubscriberProjection(ctx)
-    // Resolve once registered; the opening snapshot follows on the stream. A racing close disposes it.
-    dispose = await host.subscribe({
-      ...(projectBackgroundTasks ? { projectBackgroundTasks } : {}),
-      commandsOnRequest: clientRequestsCommands(ctx),
-      readsCurrentRequests: clientReadsCurrentRequests(ctx),
-      id: subscriptionId,
-      sessionId: params.sessionId,
-      ...queuedImages.queuedImageSubscriber(ctx),
-      projectQueuePublication: (publication) =>
-        queuedImages.projectQueuedImageCardPublication(publication, ctx),
-      emit: (event) =>
-        emit(
-          projectReceiptDeviceEvent(
-            projectTurnItemEvent(
-              projectBackgroundTaskEvent(event, ctx),
-              ctx,
-              host.sessionAgent(params.sessionId)
-            ),
-            ctx
+    let host: Awaited<ReturnType<typeof requireInstalledHost>>
+    try {
+      host = await requireInstalledHost(ctx, params.sessionId)
+      if (stream.isClosed()) {
+        return
+      }
+      const projectBackgroundTasks = backgroundTaskSubscriberProjection(ctx)
+      // Resolve once registered; the opening snapshot follows on the stream. A racing close disposes it.
+      dispose = await host.subscribe({
+        ...(projectBackgroundTasks ? { projectBackgroundTasks } : {}),
+        commandsOnRequest: clientRequestsCommands(ctx),
+        readsCurrentRequests: clientReadsCurrentRequests(ctx),
+        id: subscriptionId,
+        sessionId: params.sessionId,
+        ...queuedImages.queuedImageSubscriber(ctx),
+        projectQueuePublication: (publication) =>
+          queuedImages.projectQueuedImageCardPublication(publication, ctx),
+        emit: (event) =>
+          emit(
+            projectReceiptDeviceEvent(
+              projectTurnItemEvent(
+                projectBackgroundTaskEvent(event, ctx),
+                ctx,
+                host.sessionAgent(params.sessionId)
+              ),
+              ctx
+            )
+          ),
+        end: (cause) => {
+          if (stream.isClosed()) {
+            return
+          }
+          console.warn(
+            '[agent-session] ending stream after a failed frame',
+            params.sessionId,
+            cause
           )
-        ),
-      end: (cause) => {
-        if (stream.isClosed()) {
-          return
-        }
-        console.warn('[agent-session] ending stream after a failed frame', params.sessionId, cause)
-        try {
-          emitFrame({ type: 'end' })
-        } catch {
-          // The transport is gone; releasing the stream below is all that is left to do.
-        }
-        stream.close()
-      },
-      ...(params.cursor ? { cursor: params.cursor } : {}),
-      snapshotCatchUp: clientSupportsSnapshotCatchUp(ctx),
-      ...(capabilities?.promptSuggestions === 1 ? { showsPromptSuggestions: true } : {}),
-      ...(appends ? { holdsTextBase: appends.holdsBase } : {}),
-      ...(viewer
-        ? {
-            liveTextViewer: viewer,
-            liveTextShown: capabilities?.liveTextViewer?.shown === true,
-            onLiveTextShown: (set: (shown: boolean) => void) => {
-              releaseViewer = registerLiveTextViewer(
-                viewer,
-                capabilities?.liveTextViewer?.seq ?? 0,
-                set
-              )
+          try {
+            emitFrame({ type: 'end' })
+          } catch {
+            // The transport is gone; releasing the stream below is all that is left to do.
+          }
+          stream.close()
+        },
+        ...(params.cursor ? { cursor: params.cursor } : {}),
+        snapshotCatchUp: clientSupportsSnapshotCatchUp(ctx),
+        ...(capabilities?.promptSuggestions === 1 ? { showsPromptSuggestions: true } : {}),
+        ...(appends ? { holdsTextBase: appends.holdsBase } : {}),
+        ...(viewer
+          ? {
+              liveTextViewer: viewer,
+              liveTextShown: capabilities?.liveTextViewer?.shown === true,
+              onLiveTextShown: (set: (shown: boolean) => void) => {
+                releaseViewer = registerLiveTextViewer(
+                  viewer,
+                  capabilities?.liveTextViewer?.seq ?? 0,
+                  set
+                )
+              }
             }
-          }
-        : {}),
-      // Every phone's app, whatever its version, ends a stream over a frame its bridge cannot carry.
-      ...(ctx.clientKind === 'mobile'
-        ? {
-            boundedFrames: true,
-            ...(clientReadsCurrentRequests(ctx) ? { scope: 'own-agent' as const } : {})
-          }
-        : {})
-    })
+          : {}),
+        // Every phone's app, whatever its version, ends a stream over a frame its bridge cannot carry.
+        ...(ctx.clientKind === 'mobile'
+          ? {
+              boundedFrames: true,
+              ...(clientReadsCurrentRequests(ctx) ? { scope: 'own-agent' as const } : {})
+            }
+          : {})
+      })
+    } catch (error) {
+      stream.close()
+      throw error
+    }
     if (stream.isClosed()) {
       releaseViewer()
       dispose()

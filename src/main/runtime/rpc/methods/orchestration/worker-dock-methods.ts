@@ -134,39 +134,80 @@ export const ORCHESTRATION_WORKER_DOCK_METHODS = [
       { runtime, signal, connectionId, requestId },
       emit
     ) =>
-      new Promise<void>((resolve) => {
+      new Promise<void>((resolve, reject) => {
         if (signal?.aborted) {
           resolve()
           return
         }
         const key = `worker-dock:${connectionId ?? 'local'}:${++sequence}`
-        const close = () => runtime.cleanupSubscription(key)
-        const db = runtime.getOrchestrationDb()
-        const stop = subscribeWorkerDock(
-          db,
-          party,
-          emit,
-          workerDockActivitySource(db, party, runtime),
-          includeRows !== false,
-          currentOnly,
-          workerDockElsewhereActivitySource(db, workerDockSession(party), runtime)
-        )
-        runtime.registerSubscriptionCleanup(
-          key,
-          () => {
-            stop()
-            signal?.removeEventListener('abort', close)
-            // A relay holds a stream's id until its end frame, as crew streams send.
+        let closed = false
+        let failed = false
+        let emitting = false
+        let endEmitted = false
+        let stop = (): void => {}
+        let release = (): void => {}
+        const close = (): void => release()
+        const cleanup = (): void => {
+          closed = true
+          stop()
+          signal?.removeEventListener('abort', close)
+          // A relay holds a stream's id until its end frame, as crew streams send. Skip emitting
+          // an end frame when cleanup ran synchronously from a terminal reply or setup failure.
+          if (!failed && !emitting && !endEmitted) {
+            endEmitted = true
             emit({ type: 'end' })
+          }
+          if (!failed) {
             resolve()
-          },
-          connectionId,
-          // A phone ends this one stream by its request id (`orchestration.workerApprovalsUnsubscribe`).
-          requestId
-        )
+          }
+        }
+        // Register before subscribing so a synchronous oversize first frame (> 4 MiB) or concurrent
+        // unsubscribe immediately releases this stream and disposes the returned listener.
+        if (typeof runtime.registerOwnedSubscriptionCleanup === 'function') {
+          release = runtime.registerOwnedSubscriptionCleanup(
+            key,
+            cleanup,
+            connectionId,
+            requestId
+          ).releaseIfCurrent
+        } else {
+          runtime.registerSubscriptionCleanup(key, cleanup, connectionId, requestId)
+          release = () => runtime.cleanupSubscription(key)
+        }
         signal?.addEventListener('abort', close, { once: true })
         if (signal?.aborted) {
           close()
+          return
+        }
+        try {
+          const db = runtime.getOrchestrationDb()
+          stop = subscribeWorkerDock(
+            db,
+            party,
+            (frame) => {
+              if (closed) {
+                return
+              }
+              emitting = true
+              try {
+                emit(frame)
+              } finally {
+                emitting = false
+              }
+            },
+            workerDockActivitySource(db, party, runtime),
+            includeRows !== false,
+            currentOnly,
+            workerDockElsewhereActivitySource(db, workerDockSession(party), runtime)
+          )
+        } catch (error) {
+          failed = true
+          close()
+          reject(error)
+          return
+        }
+        if (closed) {
+          stop()
         }
       })
   })
