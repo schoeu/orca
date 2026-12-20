@@ -13,6 +13,8 @@ export type StructuredAgentSessionOptionsArgs = {
   transportEnabled: boolean
   isVisible: boolean
   providerVisible: boolean
+  /** True while a room member's option reads are intentionally paused (non-selected recipient). */
+  optionsPaused?: boolean
   providerStarting?: boolean
   providerRunning?: boolean
   hostOptionStamp?: string

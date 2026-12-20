@@ -247,6 +247,7 @@ export function BotGroupChat({
                 target={botTarget(group)}
                 turn={turn}
                 visible={isVisible}
+                readOptions={turn.sessionId === chosenId}
                 report={report}
               />
             ))

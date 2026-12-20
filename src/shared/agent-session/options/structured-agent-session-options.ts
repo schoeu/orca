@@ -48,6 +48,8 @@ export type StructuredAgentSessionOptionState = AgentSessionChildPermissionField
   optionsAnswerPresent?: true
   /** Accepted inputs were cleared while away and await the next options answer. */
   acceptedInputsStale?: true
+  /** Separate host model catalog was cleared while paused and awaits a fresh catalog answer. */
+  catalogRefreshPending?: true
   sessionNeverStarted?: boolean
   /** The view opened this chat as a new one; says so before the host's first answer does. */
   newChat?: true
@@ -134,7 +136,10 @@ export function applyStructuredAgentSessionModelCatalog(
           discoveredModel(model, catalog.fastModeSupport?.supported === true, state.record.agent)
         )
   if (catalog.origin === 'unknown' || (!installed && models.length === 0)) {
-    return settleStructuredAgentSessionBuiltinCatalog(state)
+    const settled = settleStructuredAgentSessionBuiltinCatalog(state)
+    return !listingInProgress && settled.catalogRefreshPending
+      ? { ...settled, catalogRefreshPending: undefined }
+      : settled
   }
   // Only new launches may name the listing default; use host evidence, or agent knowledge for old hosts. Reopened chats may retain another model.
   const namesDefault =
@@ -150,6 +155,7 @@ export function applyStructuredAgentSessionModelCatalog(
       ...(namesDefault ? { defaultModelIsCliDefault: true } : {})
     },
     ...(installed ? { verifiedModelIds } : {}),
+    catalogRefreshPending: listingInProgress ? state.catalogRefreshPending : undefined,
     catalogSource: state.catalogSource === 'live' ? 'live' : 'host',
     acceptedInputSources: state.optionsAnswerPresent
       ? state.acceptedInputSources
@@ -211,6 +217,7 @@ export function applyStructuredAgentSessionOptions(
     ...state,
     optionsAnswerPresent: true,
     acceptedInputsStale: undefined,
+    catalogRefreshPending: keepCatalog ? state.catalogRefreshPending : undefined,
     interactionModeSupported: current.interactionMode !== undefined,
     sessionNeverStarted: result.sessionNeverStarted,
     reportedEffort: state.record.agent === 'pi' ? current.reportedEffort : undefined,

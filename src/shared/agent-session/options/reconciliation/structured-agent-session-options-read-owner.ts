@@ -3,7 +3,12 @@ import type { AgentSessionModelCatalogResult } from '../../agent-session-wire'
 import type { AgentSessionOptionsResult } from '../protocol/agent-session-options-result'
 import { createCoalescingKeyedRunner } from '../../../concurrency/coalescing-keyed-runner'
 import { structuralValuesEqualIgnoringUndefined } from '../../../collections/structural-value-equality'
-import { cloneStructuredAgentSessionOptionRecord } from './structured-agent-session-option-state'
+import {
+  applyResumeCatalogBarrierAfterOptions,
+  reconcilePauseResumeAttach,
+  resetOwnerStructuredAgentSessionOptionState,
+  staleAwayStructuredAgentSessionOptionState
+} from './structured-agent-session-options-pause'
 import {
   applyStructuredAgentSessionModelCatalog,
   applyStructuredAgentSessionOptions,
@@ -25,6 +30,8 @@ type ReadContext = {
   coherentCatalog: boolean
   authority: () => unknown
   isCurrent: () => boolean
+  /** A group member unselected by the composer pauses option reads and must refresh before accepting picks on return. */
+  paused?: boolean
   request: () => Promise<AgentSessionOptionsResult>
   accepted?: () => void
 }
@@ -37,6 +44,7 @@ type ReadSnapshot = {
     sessionId: string | null
     fence: number | null
   } | null
+  pendingRefresh: boolean
 }
 const same = (left: readonly unknown[], right: readonly unknown[]) =>
   left.length === right.length && left.every((value, index) => Object.is(value, right[index]))
@@ -54,7 +62,8 @@ const applyKeepingIdentity = (
 export function createStructuredAgentSessionOptionsReadOwner(
   seed: StructuredAgentSessionOptionState
 ) {
-  let snapshot: ReadSnapshot = { optionState: seed, support: null }
+  let snapshot: ReadSnapshot = { optionState: seed, support: null, pendingRefresh: false }
+  let awaitingResumeCatalog = false
   let previous: ReadContext | undefined
   let lease: (ReadContext & { key: string }) | undefined
   let leases = 0
@@ -144,11 +153,19 @@ export function createStructuredAgentSessionOptionsReadOwner(
       cancelRetry()
       const before = snapshot
       const { optionCatalog } = attached
-      const optionState = optionCatalog
+      const appliedState = optionCatalog
         ? applyKeepingIdentity(before.optionState, (current) =>
             applyStructuredAgentSessionOptions(current, optionCatalog, result, attached)
           )
         : before.optionState
+      const barrier = applyResumeCatalogBarrierAfterOptions(appliedState, {
+        pendingRefresh: before.pendingRefresh,
+        awaitingResumeCatalog,
+        coherentCatalog: attached.coherentCatalog,
+        modelsKnown: result.modelsKnown
+      })
+      awaitingResumeCatalog = barrier.awaitingResumeCatalog
+      const { optionState } = barrier
       const support =
         before.support &&
         same(before.support.owner, attached.owner) &&
@@ -156,8 +173,12 @@ export function createStructuredAgentSessionOptionsReadOwner(
         structuralValuesEqualIgnoringUndefined(before.support.result, result)
           ? before.support
           : { result, owner: attached.owner, sessionId: attached.sessionId, fence: attached.fence }
-      if (optionState !== before.optionState || support !== before.support) {
-        snapshot = { optionState, support }
+      if (
+        optionState !== before.optionState ||
+        support !== before.support ||
+        before.pendingRefresh
+      ) {
+        snapshot = { optionState, support, pendingRefresh: false }
       }
       attached.accepted?.()
       attached.controller.retire(completed)
@@ -198,44 +219,40 @@ export function createStructuredAgentSessionOptionsReadOwner(
     /** Its view moved to another chat: the answer stays to show on return, but the process may restart
      * and the options move meanwhile, so its reports and accepted inputs wait for the next answer. */
     markAway() {
-      const current = snapshot.optionState
       snapshot = {
         ...snapshot,
-        optionState: {
-          ...current,
-          record: cloneStructuredAgentSessionOptionRecord(current.record),
-          reportedPermissionMode: undefined,
-          reportedEffort: undefined,
-          fallbackModel: undefined,
-          sessionNeverStarted: undefined,
-          catalogNamesConfiguredModel: undefined,
-          ...(current.acceptedInputSources
-            ? { acceptedInputSources: {}, acceptedInputsStale: true as const }
-            : {})
-        }
+        optionState: staleAwayStructuredAgentSessionOptionState(snapshot.optionState)
       }
     },
     attach(context: ReadContext) {
       const sameOwner = !previous || same(previous.owner, context.owner)
       if (!previous || !sameOwner || !same(previous.reset, context.reset)) {
-        const current = snapshot.optionState
-        const kept =
-          sameOwner &&
-          (current.optionsAnswerPresent ||
-            (current.catalogSource !== 'seed' && current.catalogSource !== null))
-            ? {
-                ...current,
-                record: cloneStructuredAgentSessionOptionRecord(current.record),
-                reportedPermissionMode: undefined,
-                reportedEffort: undefined,
-                fallbackModel: undefined,
-                sessionNeverStarted: undefined
-              }
-            : context.seed()
         // Support stays tagged with its session; consumers filter by session, so it bridges a re-pair.
+        if (!sameOwner) {
+          awaitingResumeCatalog = false
+        }
         snapshot = {
           ...snapshot,
-          optionState: sameOwner ? { ...kept, permissionMode: current.permissionMode } : kept
+          optionState: resetOwnerStructuredAgentSessionOptionState(
+            snapshot.optionState,
+            sameOwner,
+            context.seed
+          ),
+          ...(sameOwner ? {} : { pendingRefresh: false })
+        }
+        notify()
+      }
+      const attachedBarrier = reconcilePauseResumeAttach(
+        snapshot.optionState,
+        context,
+        awaitingResumeCatalog
+      )
+      awaitingResumeCatalog = attachedBarrier.awaitingResumeCatalog
+      if (attachedBarrier.optionState !== snapshot.optionState || attachedBarrier.pendingRefresh) {
+        snapshot = {
+          ...snapshot,
+          optionState: attachedBarrier.optionState,
+          ...(attachedBarrier.pendingRefresh ? { pendingRefresh: true } : {})
         }
         notify()
       }
@@ -257,8 +274,11 @@ export function createStructuredAgentSessionOptionsReadOwner(
       _event: 'demand' | 'progress' | 'settled'
     ) {
       const context = lease
-      if (!context) {
+      if (!context || context.paused) {
         return
+      }
+      if (catalog && !catalog.listingInProgress) {
+        awaitingResumeCatalog = false
       }
       updateOptionState((state) =>
         applyKeepingIdentity(state, (current) =>

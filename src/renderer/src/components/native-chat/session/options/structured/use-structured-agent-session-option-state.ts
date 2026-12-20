@@ -46,6 +46,7 @@ export function useStructuredAgentSessionOptionState(args: {
   worktree?: string
   seedsModel: boolean
   providerVisible: boolean
+  optionsPaused?: boolean
   providerStarting: boolean
   /** The option values the host's status carries: a pick made on another device moves it. */
   hostOptionStamp: string
@@ -62,6 +63,7 @@ export function useStructuredAgentSessionOptionState(args: {
     seedsModel,
     providerStarting,
     providerVisible,
+    optionsPaused = false,
     readsBeforeStart,
     sessionId,
     target,
@@ -79,7 +81,7 @@ export function useStructuredAgentSessionOptionState(args: {
     )
   )
   const readerSnapshot = useSyncExternalStore(reader.subscribe, reader.getSnapshot)
-  const { optionState } = readerSnapshot
+  const { optionState, pendingRefresh } = readerSnapshot
   const authority = structuredSessionSelectionAuthority(target)
   const controller = structuredSessionSelectionController(target, sessionId, agent)
   const hostKey = structuredAgentSessionHostKey(target)
@@ -152,9 +154,11 @@ export function useStructuredAgentSessionOptionState(args: {
           }),
         controller,
         eligible:
+          !optionsPaused &&
           providerVisible &&
           (!providerStarting || readsBeforeStart || takesSelection) &&
           optionCatalog !== null,
+        paused: optionsPaused,
         optionCatalog,
         newLaunch,
         coherentCatalog,
@@ -186,6 +190,7 @@ export function useStructuredAgentSessionOptionState(args: {
       seedsModel,
       worktree,
       providerVisible,
+      optionsPaused,
       providerStarting,
       readsBeforeStart,
       takesSelection,
@@ -279,6 +284,7 @@ export function useStructuredAgentSessionOptionState(args: {
     receiveCatalog,
     isCurrentContext,
     optionState,
+    pendingRefresh,
     optionStateRef,
     activeOptionRecordRef,
     updateOptionState

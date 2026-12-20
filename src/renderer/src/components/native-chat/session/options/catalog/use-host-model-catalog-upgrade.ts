@@ -61,6 +61,8 @@ export function useHostModelCatalogUpgrade(args: {
   reportedUnpickedModel?: boolean
   /** The host runs the chat's agent: a reason its start gave ends with it. */
   providerRunning?: boolean
+  /** A paused member's cleared catalog awaits a fresh fetch; retry transiently failed reads. */
+  catalogRefreshPending?: boolean
   /** A listing landed after the chat's options were read, which answered without it. */
   onListingLanded?: () => void
   receiveCatalog: (
@@ -86,12 +88,15 @@ export function useHostModelCatalogUpgrade(args: {
     worktree
   } = args
   const receiver = useRef(args.receiveCatalog)
+  const catalogRefreshPendingRef = useRef(args.catalogRefreshPending === true)
+  const failedRefreshRetries = useRef(0)
   const recordsNewChat = useRef(newLaunch && args.hasTurn !== true)
   const recordingWait = useRef<string | null>(null)
   useEffect(() => {
     receiver.current = args.receiveCatalog
+    catalogRefreshPendingRef.current = args.catalogRefreshPending === true
     recordsNewChat.current = newLaunch && args.hasTurn !== true
-  }, [args.receiveCatalog, newLaunch, args.hasTurn])
+  }, [args.receiveCatalog, args.catalogRefreshPending, newLaunch, args.hasTurn])
   const waitKey = `${structuredAgentSessionHostKey(target)}\u0000${agent}\u0000${sessionId}`
   // Re-read Antigravity's catalog and drop stale signed-out verdicts on sign-in or auth changes across threads.
   const antigravityCatalogVersion = useSyncExternalStore(
@@ -130,7 +135,15 @@ export function useHostModelCatalogUpgrade(args: {
       ? verdict.unavailable
       : null
   const [rereads, setRereads] = useState(0)
+  const [retryScheduled, setRetryScheduled] = useState(0)
   const recheck = useCallback(() => setRereads((count) => count + 1), [])
+  useEffect(() => {
+    if (retryScheduled === 0 || !enabled) {
+      return
+    }
+    const timer = setTimeout(recheck, 250)
+    return () => clearTimeout(timer)
+  }, [enabled, recheck, retryScheduled])
   // Rechecking a refused Command spawns a login shell, so focus and turn edges leave it to picker opens.
   const said = unavailable !== null && unavailable.reason !== 'agentCommandNotRunnable'
   const turnWhileSaid = said ? (args.turnId ?? null) : null
@@ -143,18 +156,21 @@ export function useHostModelCatalogUpgrade(args: {
       AGENT_SESSION_MODEL_EFFORT_DISCOVERY_CAPABILITY
     ) === 'supported'
   const selectedModel = canDiscoverEfforts ? args.selectedModel : undefined
+  const watchFocus = said || args.catalogRefreshPending === true
   useEffect(() => {
-    if (!said) {
+    if (!watchFocus) {
       return
     }
     window.addEventListener('focus', recheck)
     return () => window.removeEventListener('focus', recheck)
-  }, [said, recheck])
+  }, [watchFocus, recheck])
   useEffect(() => {
     if (!enabled || !optionCatalog) {
+      failedRefreshRetries.current = 0
       return
     }
     let stale = false
+    let leave: (() => void) | null = null
     // A read sent before the chat's first turn or send answers for the account a new chat pins;
     // so does the listing such a read waits on, whichever later run picks that up. Each new read decides alone.
     const readRecords = recordsNewChat.current
@@ -204,20 +220,36 @@ export function useHostModelCatalogUpgrade(args: {
       }
       receiver.current(catalog, settled ? 'settled' : event)
     }
-    let leave: (() => void) | null = null
+    const handleCatalogFailure = (): void => {
+      if (stale) {
+        return
+      }
+      apply(null)
+      if (catalogRefreshPendingRef.current && failedRefreshRetries.current < 2) {
+        failedRefreshRetries.current += 1
+        setRetryScheduled((count) => count + 1)
+      }
+    }
     const waitForListing = (): void => {
       recordingWait.current = waitRecords ? waitKey : null
       leave = joinHostModelListingWait(
         waitKey,
         () => read(true),
         (catalog) => {
+          if (catalog === null) {
+            handleCatalogFailure()
+            return
+          }
+          if (!catalog.listingInProgress) {
+            failedRefreshRetries.current = 0
+          }
           apply(
             catalog,
-            catalog !== null && !catalog.listingInProgress && catalog.origin !== 'unknown',
+            !catalog.listingInProgress && catalog.origin !== 'unknown',
             'progress',
             waitRecords
           )
-          if (catalog && catalog.origin !== 'unknown' && !catalog.listingInProgress) {
+          if (catalog.origin !== 'unknown' && !catalog.listingInProgress) {
             onListingLanded?.()
           }
         }
@@ -243,17 +275,16 @@ export function useHostModelCatalogUpgrade(args: {
           if (stale) {
             return
           }
+          if (!catalog.listingInProgress) {
+            failedRefreshRetries.current = 0
+          }
           apply(catalog)
           // Only hosts reporting an active listing support the wait parameter.
           if (catalog.listingInProgress === true) {
             waitForListing()
           }
         })
-        .catch(() => {
-          if (!stale) {
-            apply(null)
-          }
-        })
+        .catch(() => handleCatalogFailure())
     }
     return () => {
       stale = true

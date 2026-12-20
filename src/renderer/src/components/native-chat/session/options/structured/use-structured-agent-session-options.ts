@@ -48,6 +48,7 @@ export function useStructuredAgentSessionOptions(args: StructuredAgentSessionOpt
     optionView,
     takesSendOptions,
     optionState,
+    pendingRefresh,
     optionStateRef,
     activeOptionRecordRef,
     controller,
@@ -69,6 +70,7 @@ export function useStructuredAgentSessionOptions(args: StructuredAgentSessionOpt
     ...(launch?.worktree ? { worktree: launch.worktree } : {}),
     seedsModel: launchSeedOptions?.model !== undefined,
     providerVisible,
+    ...(args.optionsPaused ? { optionsPaused: true } : {}),
     providerStarting,
     hostOptionStamp: args.hostOptionStamp ?? '',
     // Before start only resumed chats have recorded model evidence; new chats must wait instead of showing a guess.
@@ -77,14 +79,31 @@ export function useStructuredAgentSessionOptions(args: StructuredAgentSessionOpt
     unloadedTurnRevisions: args.unloadedTurnRevisions
   })
 
-  const acceptsPicks = (!transportEnabled || fence !== null) && launch?.seedPending !== true
+  const optionsRefreshPending = args.optionsPaused === true || pendingRefresh
+  const catalogRefreshPending = optionState.catalogRefreshPending === true
+  const acceptsPicks =
+    (!transportEnabled || fence !== null) && launch?.seedPending !== true && !optionsRefreshPending
 
   const interactionReadyRef = useRef(acceptsPicks)
   const lockSnapshotRef = useRef(
     (snapshot: ReturnType<typeof structuredAgentSessionOptionSnapshot>) => snapshot
   )
   const lockSnapshot = (snapshot: ReturnType<typeof structuredAgentSessionOptionSnapshot>) =>
-    !acceptsPicks ? lockedStructuredAgentSessionOptionSnapshot(snapshot) : snapshot
+    optionsRefreshPending
+      ? snapshot.map((descriptor) => ({
+          ...descriptor,
+          settable: false,
+          disabledReason: 'models-loading' as const
+        }))
+      : !acceptsPicks
+        ? lockedStructuredAgentSessionOptionSnapshot(snapshot)
+        : catalogRefreshPending
+          ? snapshot.map((descriptor) =>
+              ['model', 'effort', 'serviceTier', 'fastMode'].includes(descriptor.id)
+                ? { ...descriptor, settable: false, disabledReason: 'models-loading' as const }
+                : descriptor
+            )
+          : snapshot
   useLayoutEffect(() => {
     interactionReadyRef.current = acceptsPicks
     lockSnapshotRef.current = lockSnapshot
@@ -115,6 +134,7 @@ export function useStructuredAgentSessionOptions(args: StructuredAgentSessionOpt
     reportedUnpickedModel:
       newLaunch && launchSeedOptions?.model === undefined && optionState.catalogSource === 'live',
     ...(args.providerRunning ? { providerRunning: true } : {}),
+    ...(catalogRefreshPending ? { catalogRefreshPending: true } : {}),
     activeOptionRecordRef,
     updateOptionState,
     receiveCatalog

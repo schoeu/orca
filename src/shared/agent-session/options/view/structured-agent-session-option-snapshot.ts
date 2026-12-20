@@ -286,6 +286,8 @@ export function lockedStructuredAgentSessionOptionSnapshot(
   )
 }
 
+const CATALOG_DEPENDENT_OPTION_IDS = new Set(['model', 'effort', 'serviceTier', 'fastMode'])
+
 export function canSetStructuredAgentSessionOption(
   state: StructuredAgentSessionOptionState,
   id: string,
@@ -294,7 +296,12 @@ export function canSetStructuredAgentSessionOption(
   interactionReady = true,
   pending = false
 ): boolean {
-  if (!interactionReady || pending || (id === 'fastMode' && state.fastModeRestricted)) {
+  if (
+    !interactionReady ||
+    pending ||
+    (id === 'fastMode' && state.fastModeRestricted) ||
+    (state.catalogRefreshPending === true && CATALOG_DEPENDENT_OPTION_IDS.has(id))
+  ) {
     return false
   }
   if (id === 'permissionMode' || id === 'interactionMode') {
